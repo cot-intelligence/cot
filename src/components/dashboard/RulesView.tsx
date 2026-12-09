@@ -9,6 +9,7 @@ import {
   draftRuleFromEvent,
   RuleSpecError,
   setEnforcementPaused,
+  setEnforcementUnavailablePosture,
   updateRule,
   type RuleCondition,
   type RuleField,
@@ -17,6 +18,7 @@ import {
   type RuleSchema,
   type RuleSpec,
   type RuleThreshold,
+  type RuleUnavailablePosture,
   type UserRule,
 } from '../../lib/api';
 import { agentLabel } from '../forest/AgentMark';
@@ -244,6 +246,17 @@ export function RulesView({ fromEvent }: { fromEvent?: number }) {
       void qc.invalidateQueries({ queryKey: ['ruleSchema'] });
     }
   };
+  const posture = schema?.enforcement_unavailable ?? 'ask';
+  const postures = schema?.enforcement_postures ?? (['allow', 'ask', 'deny'] as RuleUnavailablePosture[]);
+  const postureLabel: Record<RuleUnavailablePosture, string> = { allow: 'Allow', ask: 'Ask', deny: 'Block' };
+  const setPosture = async (next: RuleUnavailablePosture) => {
+    qc.setQueryData<RuleSchema>(['ruleSchema'], (sc) => (sc ? { ...sc, enforcement_unavailable: next } : sc));
+    try {
+      await setEnforcementUnavailablePosture(next);
+    } finally {
+      void qc.invalidateQueries({ queryKey: ['ruleSchema'] });
+    }
+  };
   const remove = async (r: UserRule) => {
     if (!window.confirm(`Delete “${r.spec.name}”? Its findings are removed too.`)) return;
     await deleteRule(r.id);
@@ -311,6 +324,18 @@ export function RulesView({ fromEvent }: { fromEvent?: number }) {
                     <span className="rule-pause" title={paused ? 'No rule blocks or asks until you turn this back on.' : 'Turn off to let every tool call through without deleting your rules.'}>
                       <span className={paused ? 'faint' : 'dim'}>{paused ? 'Blocking paused' : 'Blocking on'}</span>
                       <Switch on={!paused} onChange={(on) => void setPaused(!on)} label={paused ? 'Resume blocking' : 'Pause all blocking'} />
+                    </span>
+                  )}
+                  {anyBlocking && !paused && (
+                    <span className="rule-pause" title="If cot can't reach the collector in time to check a call — and can't settle it from the on-disk snapshot — this is what the agent does.">
+                      <span className="dim">If unreachable</span>
+                      <Seg
+                        id="rule-posture"
+                        label="What to do when the collector can't be reached in time"
+                        value={posture}
+                        onChange={(k) => void setPosture(k)}
+                        options={postures.map((p) => ({ k: p, l: postureLabel[p] }))}
+                      />
                     </span>
                   )}
                   {rules && <span className="mono faint" style={{ fontSize: 11 }}>{rules.filter((r) => r.enabled).length} of {rules.length} on</span>}

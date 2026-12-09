@@ -30,6 +30,9 @@ STATE_DIR = Path.home() / ".cot"
 CONFIG_PATH = STATE_DIR / "config.json"
 TRANSCRIPT_OFFSETS = STATE_DIR / "transcript_offsets.json"
 BRIDGE_PATH = STATE_DIR / "bin" / "cot"
+# The collector publishes the live enforcement state here; the bridge reads it
+# to decide a pending tool call locally when it can't reach the collector.
+ENFORCE_SNAPSHOT_PATH = STATE_DIR / "enforcement.json"
 HOOK_STATUS_PATH = STATE_DIR / "hooks_status.json"
 HOOK_BACKUPS_PATH = STATE_DIR / "hook_backups.json"
 IMPORT_PARSER_VERSION_PATH = STATE_DIR / "import_parser_version"
@@ -1546,19 +1549,439 @@ def _emit_codex_events(body: dict, source: str) -> None:
 # rule can answer. Mirrors ENFORCEMENT_SUPPORT in backend/app/user_rules.py.
 DECIDE_HOOKS = {"claude": "PreToolUse", "cursor": "preToolUse"}
 # The agent waits on this before the tool runs. On a timeout or any error the
-# call is allowed: a slow collector must never stall or block an agent.
+# authoritative decide is unavailable, and the bridge falls back to its local
+# snapshot (and, when that can't settle the call, the configured posture) rather
+# than silently allowing.
 _DECIDE_TIMEOUT_S = 0.5
+_DECIDE_UNAVAILABLE = "unavailable"  # couldn't reach the collector in time
+_DECIDE_ALLOW = "allow"  # the collector answered: no rule blocks this call
 
 
-def _decide(source: str, body: dict) -> dict | None:
-    """A cot rule's ``deny``/``ask`` decision for a pending tool call, or None to allow."""
-    hook = body.get("hook_event_name") or body.get("hook") or body.get("event") or ""
-    # Always ask, even inside the down backoff: one slow ingest post marks the
-    # collector down for a few seconds, and skipping here would let blocked
-    # calls through. A collector that is really down refuses at once; a hung
-    # one costs at most the short timeout below.
-    if DECIDE_HOOKS.get(source) != hook:
+# --- local enforcement (fallback when the collector is unreachable) --------------
+#
+# The collector is the source of truth. When it can't answer a live decide in
+# time, the bridge evaluates the enabled Block/Ask rules itself against the same
+# facts the collector would classify, from the snapshot the collector publishes.
+# A classifier/evaluator here must stay faithful to backend tool_classification
+# and user_rules; backend/tests/test_bridge_enforcement.py checks the parity.
+
+_ACTION_RANK_LOCAL = {"deny": 0, "ask": 1}
+_UNAVAILABLE_POSTURES = ("allow", "ask", "deny")
+_DEFAULT_POSTURE = "ask"
+# The bridge itself runs as a shell command from some agents' tools; blocking it
+# could cut off the very hooks that do the blocking.
+_COT_SELF_RE = re.compile(r"(^|[\s/])\.cot/bin/cot(\s|$)")
+_MATCH_CHARS = 4096
+
+# Mirrors of backend/app/tool_classification.py constants.
+_CONTEXT_PATTERNS = (
+    re.compile(r"(^|/)CLAUDE\.md$", re.I),
+    re.compile(r"(^|/)AGENTS\.md$", re.I),
+    re.compile(r"(^|/)SKILL\.md$", re.I),
+    re.compile(r"(^|/)\.cursor/rules/", re.I),
+    re.compile(r"(^|/)\.claude/", re.I),
+    re.compile(r"(^|/)skills?/", re.I),
+)
+_MEMORY_PATTERNS = (re.compile(r"(^|/)CLAUDE\.md$", re.I), re.compile(r"memory", re.I))
+_PATCH_FILE_RE = re.compile(r"\*\*\*\s+(?:Update|Add|Delete) File:\s*(.+)")
+_BROWSER_NETWORK_TOOLS = frozenset({"browser_navigate"})
+_SEARCH_TOOLS = frozenset(
+    {"Glob", "Grep", "Search", "Codebase", "GrepSearch", "FileSearch", "ListDir"}
+)
+_TOOL_ALIASES = {
+    "ReadFile": "Read", "StrReplace": "Edit", "SearchReplace": "Edit",
+    "ApplyPatch": "apply_patch", "SemanticSearch": "Search", "ListDir": "Search",
+    "rg": "Bash",
+}
+_META_TOOLS = frozenset({
+    "TodoWrite", "AwaitShell", "SwitchMode", "ReadLints", "UpdateCurrentStep",
+    "updateCurrentStep", "ToolSearch", "update_plan",
+})
+
+
+def _as_text(v) -> str:
+    return "" if v is None else str(v)[:_MATCH_CHARS]
+
+
+def _short(text, limit: int = 80) -> str:
+    if not text:
+        return ""
+    text = str(text).strip().replace("\n", " ")
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _match_patterns(path, patterns) -> bool:
+    if not path:
+        return False
+    return any(p.search(str(path).replace("\\", "/")) for p in patterns)
+
+
+def _canonical_tool_claude(name):
+    return _TOOL_ALIASES.get(name or "", name or "")
+
+
+def _tool_basename(name: str) -> str:
+    if not name:
+        return ""
+    if name.startswith("MCP:"):
+        return name[4:]
+    if name.startswith("mcp__"):
+        parts = name.split("__", 2)
+        return parts[2] if len(parts) == 3 else name
+    if "/" in name:
+        return name.rsplit("/", 1)[-1]
+    return name
+
+
+def _parse_mcp(name: str):
+    if name.startswith("MCP:"):
+        return None, name[4:]
+    if name.startswith("mcp__"):
+        parts = name.split("__", 2)
+        if len(parts) == 3:
+            return parts[1], parts[2]
+    return None, name
+
+
+def _mcp_server(tool: str):
+    """The MCP server behind a tool, matching user_rules.mcp_server: set for any
+    ``mcp__server__tool`` name regardless of how the call is categorized."""
+    if tool and tool.startswith("mcp__"):
+        parts = tool.split("__", 2)
+        if len(parts) == 3:
+            return parts[1]
+    return None
+
+
+def _web_target(ti: dict) -> str:
+    for key in ("url", "query", "search_term"):
+        val = ti.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for key in ("queries", "search_terms"):
+        vals = ti.get(key)
+        if isinstance(vals, list):
+            first = next((v.strip() for v in vals if isinstance(v, str) and v.strip()), "")
+            if first:
+                return first
+    return ""
+
+
+def _extract_path(body: dict, ti: dict):
+    for key in ("file_path", "path", "target"):
+        val = body.get(key)
+        if isinstance(val, str) and val:
+            return val
+    for key in ("file_path", "filePath", "path", "notebook_path"):
+        val = ti.get(key)
+        if isinstance(val, str) and val:
+            return val
+    edits = body.get("edits")
+    if isinstance(edits, list) and edits:
+        first = edits[0]
+        if isinstance(first, dict) and first.get("file_path"):
+            return str(first["file_path"])
+    return None
+
+
+def _network_url(ti: dict):
+    url = ti.get("url")
+    return url.strip() if isinstance(url, str) and url.strip() else None
+
+
+def _classify_claude(tool: str, ti: dict, body: dict):
+    """(category, target, mcp_server, determinate) for a Claude pre-tool body,
+    matching backend classify_tool for the enforceable fields. determinate is
+    False when the bridge can't classify the tool; the caller then leaves
+    category/target out of the facts, so any rule reading them stays undecided."""
+    if tool in ("WebFetch", "WebSearch"):
+        return "web", _web_target(ti), None, True
+    if tool in ("Bash", "Shell"):
+        return "shell", _short(ti.get("command"), 120), None, True
+    if tool in _SEARCH_TOOLS:
+        pattern = (
+            ti.get("pattern") or ti.get("glob_pattern") or ti.get("query")
+            or ti.get("glob") or ti.get("path") or ti.get("file_path") or ""
+        )
+        return "shell", _short(str(pattern)), None, True
+    if tool in ("Read", "NotebookRead"):
+        p = _extract_path(body, ti)
+        return ("context_read" if _match_patterns(p, _CONTEXT_PATTERNS) else "file_read"), p, None, True
+    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit", "Delete"):
+        p = _extract_path(body, ti)
+        return ("memory" if _match_patterns(p, _MEMORY_PATTERNS) else "file_edit"), p, None, True
+    if tool == "apply_patch":
+        patch = ti.get("command")
+        m = _PATCH_FILE_RE.search(patch) if isinstance(patch, str) else None
+        if not m:
+            return None, None, None, False
+        p = m.group(1).strip()
+        return ("memory" if _match_patterns(p, _MEMORY_PATTERNS) else "file_edit"), p, None, True
+    if tool in ("Task", "Agent", "Subagent"):
+        # category is stable; the subagent target/label is not reproduced here,
+        # so a rule that reads target on a subagent call falls back to posture.
+        return "subagent", None, None, True
+    if tool == "Skill":
+        skill = ti.get("name") or ti.get("skill") or ti.get("command")
+        return "context_read", (_short(str(skill)) if skill else None), None, True
+    if tool.startswith("mcp__") or tool.startswith("MCP:"):
+        server, mcp_tool = _parse_mcp(tool)
+        if _tool_basename(tool) in _BROWSER_NETWORK_TOOLS:
+            url = _network_url(ti)
+            if url:
+                return "web", url, None, True
+        label = f"{server}/{mcp_tool}" if server and mcp_tool else (mcp_tool or server or tool)
+        return ("memory" if server == "memory" else "mcp"), label, server, True
+    if tool in _META_TOOLS:
+        return "meta", None, None, True
+    return None, None, None, False
+
+
+def _hour_local(ts):
+    if not ts:
         return None
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.hour if dt.tzinfo is None else dt.astimezone().hour
+
+
+def _bridge_facts(source: str, body: dict):
+    """(facts, computable) for a Claude pre-tool body. ``computable`` names the
+    fields the bridge could derive; a rule that reads any other field can't be
+    settled locally."""
+    ti = body.get("tool_input") if isinstance(body.get("tool_input"), dict) else {}
+    tool = _canonical_tool_claude(body.get("tool_name"))
+    facts = {
+        "source": source,
+        "project": body.get("cwd"),
+        "session": body.get("session_id"),
+        "hook": body.get("hook_event_name") or body.get("hook") or body.get("event"),
+        "tool": tool,
+        "hour": _hour_local(body.get("timestamp")),
+    }
+    computable = {"source", "project", "session", "hook", "tool", "hour"}
+    # mcp_server is derived from the tool name for any mcp__ tool, independent of
+    # how the call is categorized (matching user_rules._base_facts).
+    mcp_srv = _mcp_server(tool)
+    if mcp_srv is not None:
+        facts["mcp_server"] = mcp_srv
+        computable.add("mcp_server")
+    category, target, _unused_mcp, determinate = _classify_claude(tool, ti, body)
+    if determinate:
+        facts["category"] = category
+        computable.add("category")
+        if target is not None:
+            facts["target"] = target
+            computable.add("target")
+    return facts, computable
+
+
+def _num(v):
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _outside_project(facts) -> bool:
+    target, project = facts.get("target"), facts.get("project")
+    if not target or not project or not str(target).startswith(("/", "~")):
+        return False
+    path = os.path.normpath(os.path.expanduser(str(target)))
+    root = os.path.normpath(os.path.expanduser(str(project)))
+    return path != root and not path.startswith(root.rstrip("/") + "/")
+
+
+# Leaf ops the bridge can evaluate locally; curated detectors (sensitive paths,
+# risky commands) live only in the collector, so a rule using them falls back.
+_LOCAL_OPS = frozenset({
+    "eq", "ne", "in", "not_in", "contains", "not_contains", "starts_with",
+    "ends_with", "glob", "regex", "exists", "missing", "gt", "gte", "lt", "lte",
+    "outside_project",
+})
+
+
+def _eval_leaf(node: dict, facts: dict, computable: set):
+    """True / False match, or None when the bridge can't evaluate this leaf."""
+    field = node.get("field")
+    op = node.get("op")
+    value = node.get("value")
+    if op not in _LOCAL_OPS:
+        return None
+    if op == "outside_project":
+        return _outside_project(facts) if "target" in computable else None
+    if field not in computable:
+        return None
+    val = facts.get(field)
+    if op == "exists":
+        return val not in (None, "")
+    if op == "missing":
+        return val in (None, "")
+    if field == "hour":
+        v = _num(val)
+        if v is None:
+            return False
+        try:
+            b = float(value)
+        except (TypeError, ValueError):
+            return None
+        return {
+            "eq": v == b, "ne": v != b, "gt": v > b,
+            "gte": v >= b, "lt": v < b, "lte": v <= b,
+        }.get(op, False)
+    if op in ("in", "not_in"):
+        if not isinstance(value, (list, tuple)):
+            return None
+        wanted = {str(x).lower() for x in value}
+        if op == "in":
+            return _as_text(val).lower() in wanted
+        return val not in (None, "") and _as_text(val).lower() not in wanted
+    if op == "regex":
+        try:
+            pat = re.compile(str(value), re.IGNORECASE)
+        except re.error:
+            return None
+        return val is not None and pat.search(_as_text(val)) is not None
+    if op == "glob":
+        import fnmatch
+        pattern = os.path.expanduser(str(value)).lower()
+        return val is not None and fnmatch.fnmatchcase(
+            os.path.expanduser(_as_text(val)).lower(), pattern
+        )
+    v = str(value).lower()
+    tests = {
+        "eq": lambda s: s == v, "ne": lambda s: s != v,
+        "contains": lambda s: v in s, "not_contains": lambda s: v not in s,
+        "starts_with": lambda s: s.startswith(v), "ends_with": lambda s: s.endswith(v),
+    }
+    test = tests[op]
+    if op in ("ne", "not_contains"):
+        return val in (None, "") or test(_as_text(val).lower())
+    return val is not None and test(_as_text(val).lower())
+
+
+def _eval_node(node: dict, facts: dict, computable: set):
+    """Tri-state evaluation of a condition tree: True / False / None (unknown)."""
+    if "all" in node:
+        results = [_eval_node(c, facts, computable) for c in node["all"]]
+        if any(r is False for r in results):
+            return False
+        if any(r is None for r in results):
+            return None
+        return True
+    if "any" in node:
+        results = [_eval_node(c, facts, computable) for c in node["any"]]
+        if any(r is True for r in results):
+            return True
+        if any(r is None for r in results):
+            return None
+        return False
+    if "not" in node:
+        inner = _eval_node(node["not"], facts, computable)
+        return None if inner is None else (not inner)
+    return _eval_leaf(node, facts, computable)
+
+
+def _scope_matches(scope: dict, facts: dict) -> bool:
+    sources = {str(s).lower() for s in (scope.get("sources") or [])}
+    if sources and _as_text(facts.get("source")).lower() not in sources:
+        return False
+    projects = [os.path.expanduser(str(p)).rstrip("/") for p in (scope.get("projects") or [])]
+    if projects:
+        import fnmatch
+        cwd = facts.get("project")
+        if not cwd:
+            return False
+        path = os.path.expanduser(str(cwd)).rstrip("/")
+        if not any(
+            fnmatch.fnmatchcase(path, p) or path == p or path.startswith(p + "/")
+            for p in projects
+        ):
+            return False
+    return True
+
+
+def _local_reason(action: str, rule: dict) -> str:
+    name = rule.get("name") or ""
+    lead = (
+        f"Blocked by cot rule “{name}”" if action == "deny"
+        else f"cot rule “{name}” asks first"
+    )
+    rec = str(rule.get("recommendation") or "").strip()
+    return f"{lead}. {rec}" if rec else f"{lead}."
+
+
+_enforce_cache = {"mtime": None, "data": None}
+
+
+def _load_enforce_snapshot():
+    try:
+        st = ENFORCE_SNAPSHOT_PATH.stat()
+    except OSError:
+        _enforce_cache.update(mtime=None, data=None)
+        return None
+    if _enforce_cache["mtime"] != st.st_mtime_ns:
+        try:
+            data = json.loads(ENFORCE_SNAPSHOT_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return _enforce_cache["data"]
+        _enforce_cache.update(mtime=st.st_mtime_ns, data=data if isinstance(data, dict) else None)
+    return _enforce_cache["data"]
+
+
+def _local_decide(source: str, body: dict):
+    """Settle a pending call from the local snapshot: a decision dict, the
+    string "allow" (confidently no rule blocks it), or None (can't tell)."""
+    snap = _load_enforce_snapshot()
+    if snap is None:
+        # No snapshot: an older collector, or none installed. Keep the historical
+        # fail-open rather than prompting on every call.
+        return _DECIDE_ALLOW
+    if snap.get("paused") or not snap.get("active"):
+        return _DECIDE_ALLOW
+    if source != "claude":
+        return None  # only Claude bodies are classified locally so far
+    facts, computable = _bridge_facts(source, body)
+    target = facts.get("target")
+    if isinstance(target, str) and _COT_SELF_RE.search(target):
+        return _DECIDE_ALLOW
+    best = None
+    indeterminate = False
+    for rule in snap.get("rules") or []:
+        action = rule.get("action")
+        if action not in ("deny", "ask"):
+            continue
+        if not _scope_matches(rule.get("scope") or {}, facts):
+            continue
+        result = _eval_node(rule.get("when") or {}, facts, computable)
+        if result is None:
+            indeterminate = True
+            continue
+        if result is True and (
+            best is None or _ACTION_RANK_LOCAL[action] < _ACTION_RANK_LOCAL[best["decision"]]
+        ):
+            best = {
+                "decision": action,
+                "rule_id": rule.get("id"),
+                "rule_name": rule.get("name"),
+                "reason": _local_reason(action, rule),
+            }
+    if best is not None:
+        return best
+    return None if indeterminate else _DECIDE_ALLOW
+
+
+def _decide(source: str, body: dict):
+    """Authoritative decision from the collector. Returns a decision dict
+    (deny/ask), ``_DECIDE_ALLOW`` when it answers with no block, or
+    ``_DECIDE_UNAVAILABLE`` when it can't be reached in time."""
+    hook = body.get("hook_event_name") or body.get("hook") or body.get("event") or ""
+    if DECIDE_HOOKS.get(source) != hook:
+        return _DECIDE_ALLOW  # not a pre-tool hook — nothing to block
     req = urllib.request.Request(
         f"{COT_ENDPOINT}/v1/decide/{source}",
         data=json.dumps(body, ensure_ascii=False, default=str).encode("utf-8"),
@@ -1569,10 +1992,49 @@ def _decide(source: str, body: dict) -> dict | None:
         with urllib.request.urlopen(req, timeout=_DECIDE_TIMEOUT_S) as resp:
             data = json.loads(resp.read().decode("utf-8") or "{}")
     except Exception:
-        return None
-    if not isinstance(data, dict) or data.get("decision") not in ("deny", "ask"):
-        return None
-    return data
+        return _DECIDE_UNAVAILABLE
+    if not isinstance(data, dict):
+        return _DECIDE_UNAVAILABLE
+    if data.get("decision") in ("deny", "ask"):
+        return data
+    return _DECIDE_ALLOW
+
+
+def _enforce(source: str, body: dict):
+    """Decide a pending tool call, falling back to the local snapshot and then
+    the configured posture when the collector is unreachable. Returns
+    (decision | None, marker | None): the decision drives the hook reply; the
+    marker, when set, is attached to the event so the collector records the
+    fallback once it is reachable again."""
+    res = _decide(source, body)
+    if res == _DECIDE_ALLOW:
+        return None, None
+    if isinstance(res, dict):
+        return res, None  # authoritative block
+    # Collector unavailable — try the local snapshot.
+    local = _local_decide(source, body)
+    if local == _DECIDE_ALLOW:
+        return None, None
+    if isinstance(local, dict):
+        marker = {
+            "mode": "local", "applied": local["decision"],
+            "rule_id": local.get("rule_id"), "rule_name": local.get("rule_name"),
+        }
+        return local, marker
+    # Can't settle locally — apply the configured posture and record the gap.
+    snap = _load_enforce_snapshot() or {}
+    posture = snap.get("posture")
+    if posture not in _UNAVAILABLE_POSTURES:
+        posture = _DEFAULT_POSTURE
+    marker = {"mode": "degraded", "applied": posture, "posture": posture}
+    if posture == "allow":
+        return None, marker
+    reason = (
+        "cot couldn't reach its policy service to check this call, so it applied "
+        f"the configured fallback ({posture})."
+    )
+    decision = {"decision": posture, "reason": reason, "rule_id": None, "rule_name": None}
+    return decision, marker
 
 
 def _hook_response(source: str, body: dict, decision: dict | None = None) -> dict | None:
@@ -9018,12 +9480,17 @@ def main() -> int:
         body = {"_raw": raw}
 
     hook = body.get("hook_event_name") or body.get("hook") or body.get("event") or ""
-    # Ask before the tool runs, then record the answer on the stored event.
-    decision = _decide(source, body)
+    # Ask before the tool runs, then record the answer on the stored event. When
+    # the collector is unreachable, _enforce settles the call from the local
+    # snapshot (or the configured posture) and marks the event so the collector
+    # records the fallback once it is reachable again.
+    decision, enforcement_marker = _enforce(source, body)
     if decision is not None:
         body["cot_decision"] = {
             k: decision.get(k) for k in ("decision", "rule_id", "rule_name", "reason")
         }
+    if enforcement_marker is not None:
+        body["cot_enforcement"] = enforcement_marker
     # Fold the sandbox/approval posture onto the live Codex SessionStart so it
     # matches what the importer records (Codex keeps it out of the hook payload).
     if source == "codex" and hook in ("SessionStart", "sessionStart"):

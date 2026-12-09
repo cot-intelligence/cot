@@ -2065,6 +2065,7 @@ export async function getSessionExtensions(id: string): Promise<SessionExtension
 export type RuleFieldKind = 'text' | 'number' | 'enum';
 export type RuleType = 'match' | 'threshold';
 export type RuleAction = 'finding' | 'ask' | 'deny';
+export type RuleUnavailablePosture = 'allow' | 'ask' | 'deny';
 
 export interface RuleField {
   name: string;
@@ -2094,6 +2095,10 @@ export interface RuleSchema {
   enforcement_sources: Record<string, RuleAction[]>;
   /** The global switch: while true no rule blocks or asks. */
   enforcement_paused: boolean;
+  /** What the bridge does with a call when it can't reach the collector in time. */
+  enforcement_unavailable: RuleUnavailablePosture;
+  /** The postures the bridge understands, for the picker. */
+  enforcement_postures: RuleUnavailablePosture[];
   sources: string[];
   fields: RuleField[];
   operators: RuleOperator[];
@@ -2185,9 +2190,24 @@ export async function getRuleSchema(): Promise<RuleSchema> {
   return json<RuleSchema>(await fetch('/v1/rules/schema'));
 }
 
+export interface EnforcementState {
+  paused: boolean;
+  unavailable_posture: RuleUnavailablePosture;
+  postures: RuleUnavailablePosture[];
+}
+
 /** Pause (or resume) every Block / Ask first rule at once. */
-export async function setEnforcementPaused(paused: boolean): Promise<{ paused: boolean }> {
+export async function setEnforcementPaused(paused: boolean): Promise<EnforcementState> {
   return json(await fetch('/v1/enforcement', { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify({ paused }) }));
+}
+
+/** What the bridge does with a call when it can't reach the collector in time. */
+export async function setEnforcementUnavailablePosture(
+  posture: RuleUnavailablePosture,
+): Promise<EnforcementState> {
+  return json(await fetch('/v1/enforcement', {
+    method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify({ unavailable_posture: posture }),
+  }));
 }
 
 export async function getRules(): Promise<UserRule[]> {
