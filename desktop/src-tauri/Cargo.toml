@@ -14,7 +14,10 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
-tauri-plugin-updater = "2"
+# Default features minus "zip": zip only serves Windows .msi.zip/.nsis.zip
+# updates and Linux .AppImage.tar.gz. cot ships macOS (.app.tar.gz, which needs
+# no feature) and a raw .AppImage, so dropping it removes zip from the tree.
+tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "system-proxy"] }
 tauri-plugin-opener = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
