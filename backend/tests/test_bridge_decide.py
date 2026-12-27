@@ -75,18 +75,21 @@ def test_decide_asks_only_on_pre_tool_hooks(monkeypatch):
     assert bridge._decide("claude", {"hook_event_name": "PreToolUse"}) == _DENY
     assert calls[0][0].endswith("/v1/decide/claude")
     assert calls[0][1] == bridge._DECIDE_TIMEOUT_S
-    assert bridge._decide("claude", {"hook_event_name": "PostToolUse"}) is None
-    assert bridge._decide("codex", {"hook_event_name": "PreToolUse"}) is None
+    assert bridge._decide("claude", {"hook_event_name": "PostToolUse"}) == bridge._DECIDE_ALLOW
+    assert bridge._decide("codex", {"hook_event_name": "PreToolUse"}) == bridge._DECIDE_ALLOW
     assert len(calls) == 1
 
 
-def test_decide_allows_on_failure(monkeypatch):
+def test_decide_reports_unavailable_on_failure(monkeypatch):
+    # _decide now distinguishes "collector said allow" from "couldn't reach it",
+    # so _enforce can fall back to the local snapshot / posture instead of
+    # silently allowing.
     _fake_collector(monkeypatch, TimeoutError())
-    assert bridge._decide("claude", {"hook_event_name": "PreToolUse"}) is None
+    assert bridge._decide("claude", {"hook_event_name": "PreToolUse"}) == bridge._DECIDE_UNAVAILABLE
     _fake_collector(monkeypatch, urllib.error.URLError("down"))
-    assert bridge._decide("cursor", {"hook_event_name": "preToolUse"}) is None
+    assert bridge._decide("cursor", {"hook_event_name": "preToolUse"}) == bridge._DECIDE_UNAVAILABLE
     _fake_collector(monkeypatch, {"decision": "allow"})
-    assert bridge._decide("claude", {"hook_event_name": "PreToolUse"}) is None
+    assert bridge._decide("claude", {"hook_event_name": "PreToolUse"}) == bridge._DECIDE_ALLOW
 
 
 def test_decide_still_asks_inside_the_down_backoff(monkeypatch):

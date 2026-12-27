@@ -522,7 +522,7 @@ def test_decide_hook_never_blocks_cot_itself():
 def test_pause_switch_allows_everything(client):
     user_rules.create_rule(_spec(action="deny"))
     assert client.post("/v1/decide/claude", json=_CLAUDE_PRE).json()["decision"] == "deny"
-    assert client.put("/v1/enforcement", json={"paused": True}).json() == {"paused": True}
+    assert client.put("/v1/enforcement", json={"paused": True}).json()["paused"] is True
     assert client.post("/v1/decide/claude", json=_CLAUDE_PRE).json() == {"decision": "allow"}
     assert client.get("/v1/rules/schema").json()["enforcement_paused"] is True
     client.put("/v1/enforcement", json={"paused": False})

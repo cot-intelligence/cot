@@ -106,6 +106,12 @@ ENFORCEMENT_SUPPORT: dict[str, tuple[str, ...]] = {
 PRE_TOOL_HOOKS = {"claude": "PreToolUse", "cursor": "preToolUse"}
 # Settings key for the global "pause all blocks" switch.
 PAUSED_KEY = "rules_enforcement_paused"
+# What the bridge does with a pending tool call when it cannot reach the
+# collector in time to decide (and cannot settle the call from its local
+# snapshot): "allow" (fail open, the historical behaviour), "ask", or "deny".
+UNAVAILABLE_KEY = "rules_enforcement_unavailable"
+UNAVAILABLE_POSTURES = ("allow", "ask", "deny")
+DEFAULT_UNAVAILABLE_POSTURE = "ask"
 
 ID_PREFIX = "user."
 
@@ -866,6 +872,55 @@ def enforcement_paused() -> bool:
 def set_enforcement_paused(paused: bool) -> None:
     db.set_setting(PAUSED_KEY, "1" if paused else "0")
     _cache["paused"] = paused
+    _refresh_enforcement_snapshot()
+
+
+def unavailable_posture() -> str:
+    """The fallback the bridge applies when it cannot reach the collector in
+    time and cannot settle the call from its local snapshot."""
+    val = db.get_setting(UNAVAILABLE_KEY)
+    return val if val in UNAVAILABLE_POSTURES else DEFAULT_UNAVAILABLE_POSTURE
+
+
+def set_unavailable_posture(posture: str) -> None:
+    if posture not in UNAVAILABLE_POSTURES:
+        raise SpecError(
+            "unavailable_posture", f"must be one of {', '.join(UNAVAILABLE_POSTURES)}"
+        )
+    db.set_setting(UNAVAILABLE_KEY, posture)
+    _refresh_enforcement_snapshot()
+
+
+def enforcement_snapshot_rules() -> list[dict[str, Any]]:
+    """The enabled ask/deny rules that can be decided before a tool runs, in the
+    shape the bridge evaluates locally when the collector is unreachable."""
+    out: list[dict[str, Any]] = []
+    for r in compiled_rules():
+        action = r.spec.get("action")
+        if not r.enabled or not r.enforceable or action not in ENFORCEMENT_ACTIONS:
+            continue
+        out.append(
+            {
+                "id": r.id,
+                "name": r.name,
+                "action": action,
+                "recommendation": r.spec.get("recommendation") or "",
+                "scope": r.spec.get("scope") or {"sources": [], "projects": []},
+                "when": r.spec["when"],
+            }
+        )
+    return out
+
+
+def _refresh_enforcement_snapshot() -> None:
+    """Rewrite the on-disk snapshot the bridge falls back to. Best-effort: a
+    write failure must never break a rule edit."""
+    try:
+        from . import enforcement_snapshot
+
+        enforcement_snapshot.write_snapshot()
+    except Exception:
+        pass
 
 
 # --- storage & cache --------------------------------------------------------------
@@ -886,6 +941,7 @@ def _invalidate() -> None:
     from .insights import forget_shared_insights  # insights imports this module
 
     forget_shared_insights()
+    _refresh_enforcement_snapshot()
 
 
 def _rows() -> list[dict[str, Any]]:
@@ -1023,6 +1079,8 @@ def schema() -> dict[str, Any]:
         "enforcement_enabled": ENFORCEMENT_ENABLED,
         "enforcement_sources": {s: list(a) for s, a in ENFORCEMENT_SUPPORT.items()},
         "enforcement_paused": enforcement_paused(),
+        "enforcement_unavailable": unavailable_posture(),
+        "enforcement_postures": list(UNAVAILABLE_POSTURES),
         "sources": list(SOURCES),
         "fields": [
             {"name": f.name, "label": f.label, "kind": f.kind, "phase": f.phase,

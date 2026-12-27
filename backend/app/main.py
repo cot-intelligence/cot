@@ -44,7 +44,7 @@ from pydantic import BaseModel, Field
 
 from . import (
     __version__, activity, ai_insights, analysis, analysis_personas, analysis_tools, context_cost, cron, db, edits,
-    extension_usage, folders, hooks_guard, hooks_install, insights, mcp_install, otlp, outcomes, passive, recovery, rule_drafts, semantic,
+    enforcement_snapshot, extension_usage, folders, hooks_guard, hooks_install, insights, mcp_install, otlp, outcomes, passive, recovery, rule_drafts, semantic,
     session_html, session_markdown, session_shape, store, timeutil, usage_line, user_rules, watch,
 )
 
@@ -352,6 +352,9 @@ _GIL_SWITCH_INTERVAL_S = 0.0005
 async def _startup() -> None:
     sys.setswitchinterval(_GIL_SWITCH_INTERVAL_S)
     db.init_db(build_search_index=False)
+    # Publish the enforcement snapshot the bridge falls back to when it cannot
+    # reach the collector, so it is current from the first tool call.
+    enforcement_snapshot.write_snapshot()
     try:
         _refresh_installed_bridge()
     except OSError:
@@ -1067,6 +1070,7 @@ async def ingest(source: str, request: Request) -> dict[str, Any]:
         _bump_revision(str(body.get("session_id") or ""))
         return {"ok": True, "attached": attached}
 
+    _record_enforcement_marker(source, body)
     result = await asyncio.to_thread(db.record_ingest, source, body)
     _bump_revision(result.get("session_id"))
     return result
@@ -2187,15 +2191,42 @@ def delete_rule(rule_id: str) -> dict[str, Any]:
 
 
 class EnforcementBody(BaseModel):
-    paused: bool
+    paused: bool | None = None
+    # "allow" | "ask" | "deny": what the bridge does when it cannot reach the
+    # collector in time and cannot settle the call from its local snapshot.
+    unavailable_posture: str | None = None
+
+
+def _enforcement_state() -> dict[str, Any]:
+    return {
+        "paused": user_rules.enforcement_paused(),
+        "unavailable_posture": user_rules.unavailable_posture(),
+        "postures": list(user_rules.UNAVAILABLE_POSTURES),
+    }
+
+
+@app.get("/v1/enforcement")
+def get_rule_enforcement() -> dict[str, Any]:
+    return _enforcement_state()
 
 
 @app.put("/v1/enforcement")
 def set_rule_enforcement(body: EnforcementBody) -> dict[str, Any]:
-    """The global switch that pauses every Block / Ask first rule at once."""
-    user_rules.set_enforcement_paused(body.paused)
-    db.record_audit_event("rules.enforcement", target="rules", detail={"paused": body.paused})
-    return {"paused": body.paused}
+    """The global switch that pauses every Block / Ask first rule at once, and
+    the fallback posture applied when the collector can't be reached in time."""
+    if body.paused is not None:
+        user_rules.set_enforcement_paused(body.paused)
+        db.record_audit_event("rules.enforcement", target="rules", detail={"paused": body.paused})
+    if body.unavailable_posture is not None:
+        try:
+            user_rules.set_unavailable_posture(body.unavailable_posture)
+        except user_rules.SpecError as exc:
+            raise _spec_error(exc)
+        db.record_audit_event(
+            "rules.enforcement", target="rules",
+            detail={"unavailable_posture": body.unavailable_posture},
+        )
+    return _enforcement_state()
 
 
 def _record_block(source: str, body: dict[str, Any], d: user_rules.Decision) -> None:
@@ -2206,6 +2237,35 @@ def _record_block(source: str, body: dict[str, Any], d: user_rules.Decision) -> 
             detail={
                 "source": source,
                 "rule": d.rule_name,
+                "session_id": body.get("session_id"),
+                "tool": body.get("tool_name"),
+            },
+        )
+    except Exception:
+        pass
+
+
+def _record_enforcement_marker(source: str, body: dict[str, Any]) -> None:
+    """Record when the bridge had to fall back because it couldn't reach the
+    collector in time: ``rules.local`` (settled from the on-disk snapshot) or
+    ``rules.unavailable`` (couldn't settle, applied the configured posture).
+    This is the only trace of a decision the live /v1/decide path never saw."""
+    marker = body.get("cot_enforcement")
+    if not isinstance(marker, dict):
+        return
+    mode = marker.get("mode")
+    if mode not in ("local", "degraded"):
+        return
+    action = "rules.local" if mode == "local" else "rules.unavailable"
+    try:
+        db.record_audit_event(
+            action,
+            target=marker.get("rule_id") or "rules",
+            detail={
+                "source": source,
+                "applied": marker.get("applied"),
+                "posture": marker.get("posture"),
+                "rule": marker.get("rule_name"),
                 "session_id": body.get("session_id"),
                 "tool": body.get("tool_name"),
             },
