@@ -1616,7 +1616,7 @@ def _match_patterns(path, patterns) -> bool:
     return any(p.search(str(path).replace("\\", "/")) for p in patterns)
 
 
-def _canonical_tool_claude(name):
+def _canonical_tool(name):
     return _TOOL_ALIASES.get(name or "", name or "")
 
 
@@ -1689,93 +1689,140 @@ def _network_url(ti: dict):
     return url.strip() if isinstance(url, str) and url.strip() else None
 
 
-def _classify_claude(tool: str, ti: dict, body: dict):
-    """(category, target, mcp_server, determinate) for a Claude pre-tool body,
-    matching backend classify_tool for the enforceable fields. determinate is
-    False when the bridge can't classify the tool; the caller then leaves
-    category/target out of the facts, so any rule reading them stays undecided."""
+def _tool_input(val) -> dict:
+    """A tool's arguments. Cursor sometimes sends them as a JSON string."""
+    if isinstance(val, str) and val.strip():
+        try:
+            val = json.loads(val)
+        except json.JSONDecodeError:
+            return {}
+    return val if isinstance(val, dict) else {}
+
+
+def _subagent_target(body: dict, ti: dict) -> str:
+    for key in ("subagent_id", "tool_call_id", "tool_use_id"):
+        val = body.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().split("\n")[0].strip()
+    desc = body.get("description") or ti.get("description") or body.get("task") or ti.get("prompt")
+    kind = body.get("subagent_type") or body.get("agent_type") or ti.get("subagent_type")
+    desc = _short(desc)
+    return f"{kind} · {desc}" if kind and desc else kind or desc or "Subagent"
+
+
+def _question_target(ti: dict) -> str:
+    questions = ti.get("questions")
+    asked = [q for q in questions if isinstance(q, dict)] if isinstance(questions, list) else []
+    ids = [str(q.get("id") or q.get("prompt") or q.get("question") or "") for q in asked]
+    key = "|".join(i for i in ids if i)
+    if not key:
+        key = "Question for the user"
+        if isinstance(questions, list) and len(questions) > 1:
+            key += f" (+{len(questions) - 1} more)"
+    return _short(key, 160)
+
+
+def _classify_pending(body: dict):
+    """(category, target) of a pending tool call, matching what the collector's
+    normalize and classify_tool make of the same body."""
+    ti = _tool_input(body.get("tool_input"))
+    tool = _canonical_tool(body.get("tool_name"))
+    if tool in ("AskUserQuestion", "AskQuestion", "request_user_input"):
+        return "question", _question_target(ti)
     if tool in ("WebFetch", "WebSearch"):
-        return "web", _web_target(ti), None, True
+        return "web", _web_target(ti)
     if tool in ("Bash", "Shell"):
-        return "shell", _short(ti.get("command"), 120), None, True
+        return "shell", _short(ti.get("command"), 120)
     if tool in _SEARCH_TOOLS:
         pattern = (
             ti.get("pattern") or ti.get("glob_pattern") or ti.get("query")
             or ti.get("glob") or ti.get("path") or ti.get("file_path") or ""
         )
-        return "shell", _short(str(pattern)), None, True
+        return "shell", _short(str(pattern))
     if tool in ("Read", "NotebookRead"):
         p = _extract_path(body, ti)
-        return ("context_read" if _match_patterns(p, _CONTEXT_PATTERNS) else "file_read"), p, None, True
-    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit", "Delete"):
+        return "context_read" if _match_patterns(p, _CONTEXT_PATTERNS) else "file_read", p
+    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit", "Delete", "apply_patch"):
         p = _extract_path(body, ti)
-        return ("memory" if _match_patterns(p, _MEMORY_PATTERNS) else "file_edit"), p, None, True
-    if tool == "apply_patch":
-        patch = ti.get("command")
-        m = _PATCH_FILE_RE.search(patch) if isinstance(patch, str) else None
-        if not m:
-            return None, None, None, False
-        p = m.group(1).strip()
-        return ("memory" if _match_patterns(p, _MEMORY_PATTERNS) else "file_edit"), p, None, True
+        if tool == "apply_patch":
+            patch = ti.get("command") or body.get("tool_input")
+            m = _PATCH_FILE_RE.search(patch) if isinstance(patch, str) else None
+            p = m.group(1).strip() if m else p
+        return "memory" if _match_patterns(p, _MEMORY_PATTERNS) else "file_edit", p
     if tool in ("Task", "Agent", "Subagent"):
-        # category is stable; the subagent target/label is not reproduced here,
-        # so a rule that reads target on a subagent call falls back to posture.
-        return "subagent", None, None, True
+        return "subagent", _subagent_target(body, ti)
+    if tool == "CreatePlan":
+        return "plan", None
     if tool == "Skill":
         skill = ti.get("name") or ti.get("skill") or ti.get("command")
-        return "context_read", (_short(str(skill)) if skill else None), None, True
-    if tool.startswith("mcp__") or tool.startswith("MCP:"):
-        server, mcp_tool = _parse_mcp(tool)
-        if _tool_basename(tool) in _BROWSER_NETWORK_TOOLS:
+        return "context_read", _short(str(skill)) if skill else None
+    if tool.startswith(("mcp__", "MCP:")) or tool in ("CallMcpTool", "call_mcp_tool"):
+        if tool.startswith(("mcp__", "MCP:")):
+            server, mcp_tool = _parse_mcp(tool)
             url = _network_url(ti)
-            if url:
-                return "web", url, None, True
-        label = f"{server}/{mcp_tool}" if server and mcp_tool else (mcp_tool or server or tool)
-        return ("memory" if server == "memory" else "mcp"), label, server, True
+        else:
+            server, mcp_tool = ti.get("server") or "", ti.get("toolName") or ti.get("tool") or ""
+            url = _tool_input(ti.get("arguments")).get("url") or _network_url(ti)
+        if url and _tool_basename(mcp_tool) in _BROWSER_NETWORK_TOOLS:
+            return "web", str(url)
+        label = f"{server}/{mcp_tool}" if server and mcp_tool else mcp_tool or server or tool
+        return "memory" if server == "memory" else "mcp", label
     if tool in _META_TOOLS:
-        return "meta", None, None, True
-    return None, None, None, False
+        return "meta", None
+    return "other", body.get("tool_name")
 
 
 def _hour_local(ts):
+    """The local hour of a hook's timestamp, or of now if it has none."""
     if not ts:
-        return None
+        return datetime.now().hour
     try:
-        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
-    except ValueError:
+        if isinstance(ts, (int, float)):
+            dt = datetime.fromtimestamp(ts / 1000 if ts > 1e11 else ts, tz=timezone.utc)
+        else:
+            dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except (ValueError, OSError, OverflowError):
         return None
-    return dt.hour if dt.tzinfo is None else dt.astimezone().hour
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone().hour
+
+
+# Fields only ever present on Cursor's payloads. Cursor also runs the hooks in
+# ~/.claude/settings.json, so they can arrive as Claude's.
+_CURSOR_MARKERS = ("cursor_version", "composer_mode", "conversation_id")
 
 
 def _bridge_facts(source: str, body: dict):
-    """(facts, computable) for a Claude pre-tool body. ``computable`` names the
-    fields the bridge could derive; a rule that reads any other field can't be
-    settled locally."""
-    ti = body.get("tool_input") if isinstance(body.get("tool_input"), dict) else {}
-    tool = _canonical_tool_claude(body.get("tool_name"))
+    """(facts, computable) for a pre-tool body. ``computable`` names the fields
+    the bridge could derive; a rule that reads any other field can't be settled
+    locally."""
+    project, session = body.get("cwd"), body.get("session_id")
+    if any(k in body for k in _CURSOR_MARKERS):
+        source = "cursor"
+    if source == "cursor":
+        roots = body.get("workspace_roots")
+        if not project and isinstance(roots, list) and roots:
+            project = roots[0]
+        session = body.get("conversation_id") or session or body.get("generation_id")
+    tool = body.get("tool_name")
+    category, target = _classify_pending(body)
     facts = {
         "source": source,
-        "project": body.get("cwd"),
-        "session": body.get("session_id"),
+        "project": project,
+        "session": str(session or "unknown"),
         "hook": body.get("hook_event_name") or body.get("hook") or body.get("event"),
         "tool": tool,
+        "mcp_server": _mcp_server(tool),
+        "category": category,
+        "target": target,
         "hour": _hour_local(body.get("timestamp")),
     }
-    computable = {"source", "project", "session", "hook", "tool", "hour"}
-    # mcp_server is derived from the tool name for any mcp__ tool, independent of
-    # how the call is categorized (matching user_rules._base_facts).
-    mcp_srv = _mcp_server(tool)
-    if mcp_srv is not None:
-        facts["mcp_server"] = mcp_srv
-        computable.add("mcp_server")
-    category, target, _unused_mcp, determinate = _classify_claude(tool, ti, body)
-    if determinate:
-        facts["category"] = category
-        computable.add("category")
-        if target is not None:
-            facts["target"] = target
-            computable.add("target")
-    return facts, computable
+    # Which program a shell command really runs takes the collector's parser.
+    # Nothing else runs a program.
+    if category != "shell":
+        facts["program"] = None
+    return facts, set(facts)
 
 
 def _num(v):
@@ -1943,8 +1990,6 @@ def _local_decide(source: str, body: dict):
         return _DECIDE_ALLOW
     if snap.get("paused") or not snap.get("active"):
         return _DECIDE_ALLOW
-    if source != "claude":
-        return None  # only Claude bodies are classified locally so far
     facts, computable = _bridge_facts(source, body)
     target = facts.get("target")
     if isinstance(target, str) and _COT_SELF_RE.search(target):

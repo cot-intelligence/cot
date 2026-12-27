@@ -77,37 +77,82 @@ def _bash_body(command):
 
 # --- classifier parity with the collector ---------------------------------------
 
-_PARITY_BODIES = [
-    {"tool_name": "WebFetch", "tool_input": {"url": "https://krash.dev"}},
-    {"tool_name": "WebSearch", "tool_input": {"query": "cot intelligence"}},
-    {"tool_name": "Bash", "tool_input": {"command": "psql -h prod.db -c 'select 1'"}},
-    {"tool_name": "Grep", "tool_input": {"pattern": "TODO", "path": "src"}},
-    {"tool_name": "Read", "tool_input": {"file_path": "/work/app/CLAUDE.md"}},
-    {"tool_name": "Read", "tool_input": {"file_path": "/work/app/main.py"}},
-    {"tool_name": "Write", "tool_input": {"file_path": "/work/app/.env"}},
-    {"tool_name": "Edit", "tool_input": {"file_path": "/home/u/.claude/memory/x.md"}},
-    {"tool_name": "mcp__github__search_issues", "tool_input": {"q": "bug"}},
-    {"tool_name": "mcp__pw__browser_navigate", "tool_input": {"url": "https://example.com"}},
+_CALLS = [
+    ("WebFetch", {"url": "https://krash.dev"}),
+    ("WebSearch", {"query": "cot intelligence"}),
+    ("WebSearch", {"search_term": "cot"}),
+    ("Bash", {"command": "psql -h prod.db -c 'select 1'"}),
+    ("Shell", {"command": "npm publish\n" + "x" * 200}),
+    ("Grep", {"pattern": "TODO", "path": "src"}),
+    ("Glob", {"glob_pattern": "**/*.ts"}),
+    ("SemanticSearch", {"query": "where is auth"}),
+    ("ListDir", {"path": "src"}),
+    ("List", {"path": "src"}),
+    ("Read", {"file_path": "/work/app/CLAUDE.md"}),
+    ("Read", {"path": "/work/app/main.py"}),
+    ("Read", {}),
+    ("Write", {"file_path": "/work/app/.env"}),
+    ("StrReplace", {"path": "/work/app/main.py"}),
+    ("Edit", {"file_path": "/home/u/.claude/memory/x.md"}),
+    ("Delete", {"path": "/work/app/old.py"}),
+    ("ApplyPatch", {"command": "*** Begin Patch\n*** Update File: a/b.py\n"}),
+    ("ApplyPatch", "*** Begin Patch\n*** Delete File: a/c.py\n"),
+    ("ApplyPatch", {"path": "a/d.py"}),
+    ("mcp__github__search_issues", {"q": "bug"}),
+    ("mcp__memory__store", {"text": "x"}),
+    ("mcp__pw__browser_navigate", {"url": "https://example.com"}),
+    ("mcp__broken", {}),
+    ("MCP:browser_navigate", {"url": "https://example.com"}),
+    ("MCP:browser_navigate", {}),
+    ("MCP:browser_click", {"ref": "e1"}),
+    ("CallMcpTool", {"server": "github", "toolName": "create_issue", "arguments": {}}),
+    ("CallMcpTool", {"server": "pw", "toolName": "browser_navigate", "arguments": '{"url": "https://a.b"}'}),
+    ("Task", {"description": "Look around", "subagent_type": "explore"}),
+    ("Subagent", {"prompt": "Look around"}),
+    ("AskQuestion", {"questions": [{"id": "q1", "prompt": "Which one?"}]}),
+    ("AskUserQuestion", {"questions": [{"question": "A?"}, {"question": "B?"}]}),
+    ("CreatePlan", {"name": "Plan", "todos": []}),
+    ("Skill", {"skill": "tdd"}),
+    ("TodoWrite", {"todos": []}),
+    ("SomethingNew", {"x": 1}),
+    ("Shell", '{"command": "ls -la"}'),
 ]
 
 
-@pytest.mark.parametrize("raw", _PARITY_BODIES)
-def test_classifier_matches_the_collector(raw):
-    from app.normalize import normalize
+def _pre_tool_body(source, tool, tool_input):
+    if source == "cursor":
+        return {"hook_event_name": "preToolUse", "conversation_id": "c1", "generation_id": "g1",
+                "workspace_roots": ["/work/app", "/work/lib"], "cursor_version": "3.1",
+                "tool_name": tool, "tool_input": tool_input, "tool_use_id": "t1"}
+    return {"hook_event_name": "PreToolUse", "cwd": "/work", "session_id": "s1",
+            "tool_name": tool, "tool_input": tool_input}
 
-    body = {"hook_event_name": "PreToolUse", "cwd": "/work", "session_id": "s1", **raw}
-    expected = normalize("claude", dict(body))
-    facts, computable = bridge._bridge_facts("claude", body)
 
-    assert "category" in computable, f"bridge should classify {raw['tool_name']}"
-    assert facts["category"] == expected["category"]
-    if expected.get("target") is not None and "target" in computable:
-        assert facts["target"] == expected["target"]
-    tool = expected.get("tool", "")
-    if tool.startswith("mcp__"):
-        # mcp_server is a derived fact in user_rules, not part of normalize output.
-        from app import user_rules
-        assert facts.get("mcp_server") == user_rules.mcp_server(tool)
+@pytest.mark.parametrize("source", ["claude", "cursor"])
+@pytest.mark.parametrize("tool,tool_input", _CALLS)
+def test_facts_match_the_collector(source, tool, tool_input):
+    """Every fact the bridge claims to know is the one the collector would use."""
+    from app import user_rules
+
+    body = _pre_tool_body(source, tool, tool_input)
+    expected = user_rules.facts_from_hook(source, dict(body))
+    facts, computable = bridge._bridge_facts(source, body)
+
+    assert {"source", "project", "session", "hook", "tool", "category",
+            "target", "mcp_server", "hour"} <= computable
+    # Only the collector can tell which program a shell command really runs.
+    assert ("program" in computable) == (expected["category"] != "shell")
+    for field in computable:
+        assert facts.get(field) == expected.get(field), field
+
+
+@pytest.mark.parametrize("ts", ["2026-12-09T00:30:00Z", "2026-12-09T00:30:00", 1765240200, "nonsense"])
+def test_the_hour_matches_the_collector(ts):
+    from app import user_rules
+
+    body = {**_pre_tool_body("claude", "Bash", {"command": "ls"}), "timestamp": ts}
+    facts, _ = bridge._bridge_facts("claude", body)
+    assert facts["hour"] == user_rules.facts_from_hook("claude", dict(body))["hour"]
 
 
 # --- _enforce: authoritative path ------------------------------------------------
@@ -199,7 +244,31 @@ def test_determinate_block_wins_over_indeterminate(snap_path, _unavailable):
     assert decision["decision"] == "deny" and marker["mode"] == "local"
 
 
-def test_non_claude_source_falls_back_to_posture(snap_path, _unavailable):
-    _write_snap(snap_path, [_rule(WEB_WHEN)], posture="ask")
-    decision, marker = bridge._enforce("cursor", _web_body())
-    assert decision["decision"] == "ask" and marker["mode"] == "degraded"
+NPM_PUBLISH = {"all": [
+    {"field": "category", "op": "eq", "value": "shell"},
+    {"field": "target", "op": "contains", "value": "npm publish"},
+]}
+
+
+@pytest.mark.parametrize("source", ["claude", "cursor"])
+def test_a_rule_only_stops_what_it_is_about(source, snap_path, _unavailable):
+    _write_snap(snap_path, [_rule(NPM_PUBLISH)])
+    decision, marker = bridge._enforce(source, _pre_tool_body(source, "Shell", {"command": "npm publish"}))
+    assert decision["decision"] == "deny" and marker["mode"] == "local"
+    for tool, tool_input in [("Shell", {"command": "ls"}), ("Read", {"path": "a.py"}), ("SomethingNew", {})]:
+        assert bridge._enforce(source, _pre_tool_body(source, tool, tool_input)) == (None, None)
+
+
+@pytest.mark.parametrize("when", [
+    PROGRAM_WHEN, {"all": [{"field": "mcp_server", "op": "eq", "value": "github"}]},
+])
+def test_a_program_or_server_rule_does_not_ask_about_other_tools(when, snap_path, _unavailable):
+    _write_snap(snap_path, [_rule(when)])
+    assert bridge._enforce("claude", _pre_tool_body("claude", "Read", {"path": "a.py"})) == (None, None)
+
+
+def test_a_rule_can_be_for_cursor_only(snap_path, _unavailable):
+    _write_snap(snap_path, [_rule(NPM_PUBLISH, scope={"sources": ["cursor"], "projects": ["/work/app"]})])
+    call = ("Shell", {"command": "npm publish"})
+    assert bridge._enforce("cursor", _pre_tool_body("cursor", *call))[0]["decision"] == "deny"
+    assert bridge._enforce("claude", _pre_tool_body("claude", *call)) == (None, None)
