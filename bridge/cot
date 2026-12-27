@@ -9408,6 +9408,31 @@ def _cmd_capture(args: list[str]) -> int:
     return proc.returncode
 
 
+# The cot CLI (github.com/cot-intelligence/cli) has a command called cot as well,
+# and this one often comes first on the PATH. The two share no subcommands: the
+# CLI passes on the ones that belong here, and what is not ours goes to the CLI.
+_CLI_COMMAND = "cot-cli"
+# Set for the CLI, so that a command neither of the two knows cannot go round in
+# circles between them.
+_CLI_MARKER = "COT_OPENED_BY_APP"
+
+
+def _cli_for(args: list[str]) -> str | None:
+    """The cot CLI if it is installed and *args* are for it, else None."""
+    if os.environ.get(_CLI_MARKER) or args[:1] == ["hook"]:
+        return None
+    # The CLI reads our usage by running us without arguments. Only a person at
+    # a terminal wants to see the CLI then.
+    if not args and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    import shutil
+
+    cli = shutil.which(_CLI_COMMAND)
+    if cli and os.path.realpath(cli) != os.path.realpath(__file__):
+        return cli
+    return None
+
+
 def main() -> int:
     if len(sys.argv) >= 2 and sys.argv[1] == "install":
         return _cmd_install(sys.argv[2:])
@@ -9444,6 +9469,12 @@ def main() -> int:
     if len(sys.argv) >= 2 and sys.argv[1] == "capture":
         return _cmd_capture(sys.argv[2:])
     if len(sys.argv) < 3 or sys.argv[1] != "hook":
+        cli = _cli_for(sys.argv[1:])
+        if cli:
+            try:
+                os.execve(cli, [cli, *sys.argv[1:]], {**os.environ, _CLI_MARKER: "1"})
+            except OSError:
+                pass  # it cannot be started, so show our own usage
         print(
             "Usage:\n"
             "  cot hook <claude|cursor|codex|opencode|hermes>  # reads a hook payload from stdin\n"
